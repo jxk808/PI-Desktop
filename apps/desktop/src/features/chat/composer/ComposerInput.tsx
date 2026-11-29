@@ -1,4 +1,4 @@
-import { useLayoutEffect } from "react";
+import { useLayoutEffect, useRef } from "react";
 import { installComposerDeletionGuard } from "./native-deletion";
 import type {
   ClipboardEvent,
@@ -8,6 +8,8 @@ import type {
   RefObject,
   SetStateAction,
 } from "react";
+import { IconChevronDown, IconChevronUp } from "../../../components/icons";
+import { TooltipButton } from "../../../components/ui";
 import { editorSelectionRange, readEditorValue } from "./editor";
 import { ComposerImagePreview } from "./ComposerImagePreview";
 import { ComposerImageHover } from "./ComposerImageHoverPreview";
@@ -84,10 +86,18 @@ export function ComposerInput({
   onFocus,
   onBlur,
 }: ComposerInputProps) {
+  // The guard installs native listeners once; the break callback stays current
+  // through a ref so a re-render does not reset its redo bookkeeping.
+  const insertNewlineRef = useRef(onInsertNewline);
+  insertNewlineRef.current = onInsertNewline;
   useLayoutEffect(() => {
     const editor = inputRef.current;
-    return editor ? installComposerDeletionGuard(editor) : undefined;
+    if (!editor) return;
+    // Enter is owned here, not by React: the native beforeinput handler replaces
+    // Chromium's break-plus-placeholder insertion with one newline.
+    return installComposerDeletionGuard(editor, () => insertNewlineRef.current());
   }, [inputRef]);
+  const navigation = suggestion?.navigation;
   return (
     <div className="composer-input-wrap">
       {imagePreview ? <ComposerImagePreview controller={imagePreview} /> : null}
@@ -123,16 +133,6 @@ export function ComposerInput({
           autoCapitalize="off"
           translate="no"
           onPaste={onPaste}
-          onBeforeInput={(event) => {
-            const native = event.nativeEvent as InputEvent;
-            if (
-              native.inputType === "insertParagraph" ||
-              native.inputType === "insertLineBreak"
-            ) {
-              event.preventDefault();
-              onInsertNewline();
-            }
-          }}
           onInput={(event) => {
             const element = event.currentTarget;
             const source = readEditorValue(element);
@@ -189,14 +189,24 @@ export function ComposerInput({
             // suggestion only acts once neither claims the key.
             const suggestionAction = composerSuggestionKeyAction(event, {
               suggestion: suggestion !== null,
+              candidateCount: navigation?.count,
               completionItems: composerAc.hasItems,
               completionOpen: composerAc.open,
             });
-            if (suggestionAction) {
-              event.preventDefault();
-              if (suggestionAction === "accept") suggestion?.accept();
-              else suggestion?.dismiss();
-              return;
+            if (suggestionAction && suggestion) {
+              if (suggestionAction === "dismiss") {
+                event.preventDefault();
+                event.stopPropagation();
+                suggestion.dismiss();
+                return;
+              }
+              const handled = suggestionAction === "accept"
+                ? suggestion.accept()
+                : navigation?.cycle(suggestionAction === "previous" ? -1 : 1);
+              if (handled) {
+                event.preventDefault();
+                return;
+              }
             }
             if (
               (event.key === "ArrowUp" || event.key === "ArrowDown") &&
@@ -224,13 +234,45 @@ export function ComposerInput({
           empty, which is what makes Tab a plain "write this for me". */}
         {value.length === 0 ? (
           suggestion ? (
-            <span
-              key={`suggestion-${suggestion.text}`}
-              className="composer-placeholder composer-placeholder-suggestion"
-              aria-hidden="true"
-            >
-              <span className="composer-suggestion-text">{suggestion.text}</span>
-              <span className="composer-suggestion-hint">{suggestion.hint}</span>
+            <span className="composer-placeholder composer-placeholder-suggestion">
+              <span className="composer-suggestion-text" aria-hidden="true">{suggestion.text}</span>
+              <span className="composer-suggestion-hint" aria-hidden="true">{suggestion.hint}</span>
+              {navigation ? (
+                <span
+                  className="composer-suggestion-navigation"
+                  onKeyDown={(event) => {
+                    if (event.key !== "Escape" || event.nativeEvent.isComposing ||
+                        event.altKey || event.ctrlKey || event.metaKey) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (composerAc.open) composerAc.close();
+                    else suggestion.dismiss();
+                    inputRef.current?.focus();
+                  }}
+                >
+                  <TooltipButton
+                    className="composer-suggestion-nav-button"
+                    type="button"
+                    tooltip={navigation.previousLabel}
+                    aria-keyshortcuts="ArrowUp"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => navigation.cycle(-1)}
+                  >
+                    <IconChevronUp size={12} aria-hidden="true" />
+                  </TooltipButton>
+                  <span className="composer-suggestion-position" aria-hidden="true">{navigation.position}</span>
+                  <TooltipButton
+                    className="composer-suggestion-nav-button"
+                    type="button"
+                    tooltip={navigation.nextLabel}
+                    aria-keyshortcuts="ArrowDown"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => navigation.cycle(1)}
+                  >
+                    <IconChevronDown size={12} aria-hidden="true" />
+                  </TooltipButton>
+                </span>
+              ) : null}
             </span>
           ) : (
             <span
@@ -244,11 +286,9 @@ export function ComposerInput({
         ) : null}
         {/* The visible line is decoration; the live region is what a screen
           reader announces, once, without stealing focus. */}
-        {suggestion ? (
-          <span className="sr-only" role="status" aria-live="polite">
-            {suggestion.text}
-          </span>
-        ) : null}
+        <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+          {suggestion ? `${navigation ? `${navigation.position}: ` : ""}${suggestion.text}` : ""}
+        </span>
       </div>
     </div>
   );

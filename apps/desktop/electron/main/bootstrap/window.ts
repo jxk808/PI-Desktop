@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { getModuleDirectory } from "../module-path";
+import { createWindowRendererCrashLoopFallback } from "./renderer-crash-loop-window";
 import {
   APP_NAME,
   builtinWindowBackground,
@@ -38,7 +39,14 @@ import {
 } from "../work-panel-window";
 import { readWindowState, writeWindowState } from "../window-preferences";
 import { suppressLinuxFramelessSystemMenu } from "../frameless-system-menu";
+import { installEditableContextMenu } from "../application-menu";
 import { isWindowFullScreen } from "../window-fullscreen";
+import { installWindowsNativeSnap } from "../window-native-snap";
+import {
+  installMaximizedWindowGuard,
+  installTransparentWindowsMaximize,
+  nativeWindowMinimumSize,
+} from "../window-native-behavior";
 import { DEFAULT_WINDOW_CORNER_RADIUS, installWindowShape } from "../window-shape";
 import {
   installWindows11CornerController,
@@ -49,7 +57,8 @@ import {
   macosWindowSurfaceOptions,
   mainWindowBackgroundOptions,
 } from "../window-background";
-import { recoverRendererAfterGone } from "../renderer-recovery";
+import { noteRendererLoaded, recoverRendererAfterGone } from "../renderer-recovery";
+import { installWindowStateSync } from "../window-state-sync";
 
 function windowsIconPath(): string | undefined {
   if (process.platform !== "win32") return undefined;
@@ -194,9 +203,10 @@ export async function createWindow({
     ? clampBoundsToWorkArea(savedState, restoreWorkArea)
     : null;
   const { width: initialMinWidth, height: initialMinHeight } =
-    clampMinimumSizeToWorkArea(
+    nativeWindowMinimumSize(
       { width: windowMinWidth, height: windowMinHeight },
       restoreWorkArea,
+      process.platform,
     );
   const initialWindowBackground = builtinWindowBackground(
     nativeTheme.shouldUseDarkColors ? "dark" : "light",
@@ -276,7 +286,20 @@ export async function createWindow({
     },
   });
   const window = windowState.mainWindow;
+  installEditableContextMenu(window);
+  installMaximizedWindowGuard(window, process.platform);
+  const setNativeMinimumSize = (width: number, height: number) => {
+    if (window.isMaximized() || isWindowFullScreen(window)) return;
+    const minimum = nativeWindowMinimumSize(
+      { width, height },
+      screen.getDisplayMatching(window.getBounds()).workArea,
+      process.platform,
+    );
+    window.setMinimumSize(minimum.width, minimum.height);
+  };
   if (process.platform === "win32") {
+    if (!windows11NativeCorners) installTransparentWindowsMaximize(window);
+    await installWindowsNativeSnap(window, () => windowState.host, logger);
     if (windows11NativeCorners) {
       await installWindows11CornerController(
         window,
@@ -401,7 +424,7 @@ export async function createWindow({
       display.workArea.width,
       windowMinWidth + panelWidth,
     );
-    window.setMinimumSize(
+    setNativeMinimumSize(
       minimumWidth,
       Math.min(windowMinHeight, display.workArea.height),
     );
@@ -447,7 +470,7 @@ export async function createWindow({
     // Never demand more width than the current work area offers, or a narrow
     // display could no longer shrink the window back on-screen (issue #544).
     const resizeWorkArea = screen.getDisplayMatching(currentBounds).workArea;
-    window.setMinimumSize(
+    setNativeMinimumSize(
       Math.min(baseBounds.width + WORK_PANEL_MIN_WIDTH, resizeWorkArea.width),
       Math.min(windowMinHeight, resizeWorkArea.height),
     );
@@ -489,12 +512,12 @@ export async function createWindow({
     );
     const minimumHeight = Math.min(windowMinHeight, display.workArea.height);
     if (next.bounds.width < currentBounds.width) {
-      window.setMinimumSize(minimumWidth, minimumHeight);
+      setNativeMinimumSize(minimumWidth, minimumHeight);
     }
     windowState.expectedWorkPanelBounds = next.bounds;
     window.setBounds(next.bounds, false);
     if (next.bounds.width >= currentBounds.width) {
-      window.setMinimumSize(minimumWidth, minimumHeight);
+      setNativeMinimumSize(minimumWidth, minimumHeight);
     }
     const appliedBounds = window.getBounds();
     windowState.expectedWorkPanelBounds = appliedBounds;
@@ -568,8 +591,13 @@ export async function createWindow({
     windowState.notificationViewingSessionId = null;
     if (windowState.mainWindow === window) resetMenuRendererReady(window);
   });
+  // A renderer that crashes before it ever finishes loading makes every
+  // reload futile: the breaker hands over to a one-time fallback (#2595).
+  const crashLoopFallback = createWindowRendererCrashLoopFallback({ state: windowState, dataDir, logger });
+  window.on("closed", crashLoopFallback.dispose);
   window.webContents.on("render-process-gone", (_event, details) => {
     windowState.notificationViewingSessionId = null;
+    crashLoopFallback.rendererGone();
     recoverRendererAfterGone(details, {
       isCurrentWindow: windowState.mainWindow === window,
       quitting: windowState.quitting,
@@ -577,6 +605,7 @@ export async function createWindow({
       windowDestroyed: window.isDestroyed(),
       webContentsDestroyed: window.webContents.isDestroyed(),
       reload: () => window.webContents.reload(),
+      onCrashLoopDetected: crashLoopFallback.crashLoopDetected,
       log: (rendererDetails, reloaded) => {
         logger.app(
           "diagnostics",
@@ -657,6 +686,10 @@ export async function createWindow({
     scheduleWorkPanelReservation();
   });
   window.webContents.on("did-finish-load", sendFullScreen);
+  window.webContents.on("did-finish-load", () => {
+    noteRendererLoaded();
+    crashLoopFallback.rendererLoaded();
+  });
 
   const sendMaximized = () => {
     if (window.isDestroyed() || window.webContents.isDestroyed()) return;
@@ -664,6 +697,7 @@ export async function createWindow({
       maximized: window.isMaximized(),
     });
   };
+  installWindowStateSync(window, sendMaximized, windowBoundsSettleMs);
 
   // After a restore/unmaximize (or leaving fullscreen) the OS puts the window
   // back to its normal bounds. Those bounds can sit outside the current work
@@ -690,7 +724,7 @@ export async function createWindow({
       { width: windowMinWidth, height: windowMinHeight },
       workArea,
     );
-    window.setMinimumSize(minimum.width, minimum.height);
+    setNativeMinimumSize(minimum.width, minimum.height);
     const fitted = clampBoundsToWorkArea(currentBounds, workArea);
     if (windowBoundsEqual(fitted, currentBounds)) return;
     windowState.expectedWorkPanelBounds = fitted;
@@ -699,16 +733,14 @@ export async function createWindow({
     windowState.workPanelBaseBounds = { ...appliedBounds };
     windowState.workPanelLastAppliedBounds = { ...appliedBounds };
   };
-  // Custom window controls (Windows/Linux) need maximize state to swap the
-  // maximize/restore glyph.
+  // Windows/Linux window controls use maximize state for the restore glyph.
   if (process.platform !== "darwin") {
-    window.on("maximize", sendMaximized);
     // Native-runner E2E fixture: establish the initial native state before
     // the renderer mounts, then let WindowControls query it through IPC.
     if (process.env.PI_DESKTOP_START_MAXIMIZED === "1") window.maximize();
   }
   window.on("unmaximize", () => {
-    if (process.platform !== "darwin") sendMaximized();
+    sendMaximized();
     refitWindowToWorkArea();
     scheduleWorkPanelReservation();
   });
@@ -718,6 +750,9 @@ export async function createWindow({
     const display = screen.getDisplayMatching(window.getBounds());
     const nextDisplayKey = displayWorkAreaKey(display.id, display.workArea);
     if (nextDisplayKey === windowState.workPanelDisplayKey) return;
+    // Refresh the snap constraint after a cross-display move without enlarging
+    // a window the user already placed in a narrower native tile.
+    setNativeMinimumSize(Math.min(windowMinWidth, window.getBounds().width), windowMinHeight);
     scheduleWorkPanelReservation();
   };
 
@@ -782,7 +817,7 @@ export async function createWindow({
         { width: workPanelMinimumWindowWidth(), height: windowMinHeight },
         screen.getDisplayMatching(window.getBounds()).workArea,
       );
-      window.setMinimumSize(minimum.width, minimum.height);
+      setNativeMinimumSize(minimum.width, minimum.height);
     }
     reconcileWorkPanelDisplay();
   };
@@ -913,7 +948,7 @@ export async function createWindow({
         { width: windowMinWidth, height: windowMinHeight },
         screen.getDisplayMatching(electronBounds).workArea,
       );
-      window.setMinimumSize(minimum.width, minimum.height);
+      setNativeMinimumSize(minimum.width, minimum.height);
       // Prefer normal layer so CG helpers and Stage Manager stay stable.
       window.setAlwaysOnTop(false);
       window.show();
@@ -1651,7 +1686,7 @@ export async function createWindow({
             await new Promise((r) => setTimeout(r, 250));
             captureViewportOverride = true;
             try {
-              windowState.mainWindow!.setMinimumSize(windowMinWidth, windowMinHeight);
+              setNativeMinimumSize(windowMinWidth, windowMinHeight);
               windowState.mainWindow!.setSize(windowMinWidth, windowMinHeight, false);
               await new Promise((r) => setTimeout(r, 350));
               await probeWorkPanelHeader("minimum-supported");
@@ -1662,7 +1697,7 @@ export async function createWindow({
                 { width: workPanelMinimumWindowWidth(), height: windowMinHeight },
                 screen.getDisplayMatching(windowState.mainWindow!.getBounds()).workArea,
               );
-              windowState.mainWindow!.setMinimumSize(
+              setNativeMinimumSize(
                 restoredMinimum.width,
                 restoredMinimum.height,
               );
@@ -1884,7 +1919,7 @@ export async function createWindow({
                 { width: workPanelMinimumWindowWidth(), height: windowMinHeight },
                 screen.getDisplayMatching(windowState.mainWindow!.getBounds()).workArea,
               );
-              windowState.mainWindow!.setMinimumSize(
+              setNativeMinimumSize(
                 restoredMinimum.width,
                 restoredMinimum.height,
               );

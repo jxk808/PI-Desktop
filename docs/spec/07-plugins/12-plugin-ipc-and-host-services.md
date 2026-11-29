@@ -98,6 +98,7 @@ acknowledgement for renderer handling; trusted-extension commands use
 ### market domain (implemented)
 - `market/refresh`
 - `market/search`
+- `market/browse`
 - `market/getDetail`
 - `market/install`
 - `market/checkUpdates`
@@ -143,6 +144,38 @@ Panel bridge fixed channels also include `app.setTheme`, `themes.upsert`,
 `themes.remove`, `themes.list`, and `themes.setVariables` (all require `ui.theme`).
 `projects.list` is read-only project metadata and needs no permission; it grants
 no file or session access.
+
+The docked File Manager (`pi.file-manager/manager`) receives
+`pluginBridge.capabilities.composerFileLines` when its loaded instance holds
+both `ui.view` and `fs.read` and is not development-loaded or disposing.
+This flag describes bridge support. Opening a view requires no Host registry
+query. Each invocation checks the enabled registry entry and loaded version
+with a five-second RPC timeout. An unavailable Host returns `HOST_UNAVAILABLE`;
+a later invocation can retry after reconnection in the same view.
+An eligible view can invoke
+`composer.addFileLines` with `{ workspace, path, start, end }`, where paths are
+absolute and lines are one-based and inclusive. The host requires the visible
+view of an enabled, registered File Manager with `ui.view` and `fs.read`, a
+matching workspace, and a path contained by a local folder of the selected
+session's project. The action inserts a draft reference. Sending the draft
+uses normal tool permissions.
+
+The same eligible docked File Manager view also receives
+`pluginBridge.startComposerFileDrag({ workspace, path })`. Preload accepts it
+during a trusted native `dragstart` and writes an opaque token to the drag's
+data transfer. A drop handled by the Composer's main frame consumes that token
+once. Starting another drag does not replace an unexpired token. Main purges
+expired tokens on drag start and keeps at most eight, evicting the oldest if
+the limit is reached. Main rechecks the visible view, live registry version,
+project and session against Host storage, and admits only regular files
+contained in the local project of a non-isolated, non-remote session. This
+adds the standard metadata-only whole-file card to the active draft.
+The drag is bound to the session selection at drag start; leaving that
+selection invalidates it even if the user returns before a pending check ends.
+If the file or project becomes unavailable before the reference is stored,
+the drop is ignored.
+If the drop target changes while Main stores the reference, Main discards the
+unclaimed record only if its path still resolves to the original record path.
 
 ## 4.1 Events (host → plugin process)
 

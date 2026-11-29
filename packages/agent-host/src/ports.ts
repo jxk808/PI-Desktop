@@ -39,17 +39,28 @@ export interface HostRpcPort {
  */
 export const TRUSTED_MODE_ORIGIN: unique symbol = Symbol("pi-desktop.modeOrigin");
 export type TrustedModeOrigin = "host" | "approval";
+/** Main-only identity: serialized input cannot request an automatic turn. */
+export const TRUSTED_BACKGROUND_CONTINUATION: unique symbol = Symbol("pi-desktop.backgroundContinuation");
+export type TrustedBackgroundContinuation = { id: string; host: object };
 
 export type TurnStartRequest = {
   [TRUSTED_MODE_ORIGIN]?: TrustedModeOrigin;
+  [TRUSTED_BACKGROUND_CONTINUATION]?: TrustedBackgroundContinuation;
   sessionId: string;
   content: string;
+  startGoal?: boolean;
   sessionMessageId?: string;
   /** Client-chosen id for the durable user row (D288); the runtime mints one otherwise. */
   userMessageId?: string;
   voiceOrigin?: VoiceOrigin;
   attachments?: AgentPromptAttachment[];
   effectivePermissionMode: RacpPermissionMode;
+  /**
+   * Ceiling the Host must enforce on every tool decision of this turn
+   * (spec §7.3). Present exactly when the admitting principal is bound by
+   * the remote ceiling; a runtime that cannot enforce it must refuse the turn.
+   */
+  permissionCeiling?: RacpPermissionMode;
   idempotencyKey?: string;
   principal: Principal;
 };
@@ -90,12 +101,15 @@ export type QueuedTurnRecord = {
   sessionId: string;
   principalSubject: string;
   content: string;
+  startGoal?: boolean;
   sessionMessageId?: string;
   /** Client-chosen id for the durable user row (D288). */
   userMessageId?: string;
   voiceOrigin?: VoiceOrigin;
   attachments?: AgentPromptAttachment[];
   effectivePermissionMode: RacpPermissionMode;
+  /** The admitting principal's ceiling, carried until the turn starts. */
+  permissionCeiling?: RacpPermissionMode;
   idempotencyKey?: string;
   /** Stable hash of the input, so a reused key with different input is a conflict. */
   inputHash: string;

@@ -58,6 +58,7 @@ export type ComposerToolbarProps = {
   contextUsage: ContextUsage | null;
   value: string;
   modelReady: boolean;
+  revisingPlan?: boolean;
   sendBlocked: boolean;
   composerTransforms: PluginComposerTransformMeta[];
   activeTransformKey: string | null;
@@ -100,6 +101,7 @@ export function ComposerToolbar({
   contextUsage,
   value,
   modelReady,
+  revisingPlan,
   sendBlocked,
   composerTransforms,
   activeTransformKey,
@@ -111,7 +113,6 @@ export function ComposerToolbar({
   abort,
   submit,
   workSessionId,
-  workSessionLabel,
 }: ComposerToolbarProps) {
   const platform = (window.piDesktop?.platform ?? "darwin") as ShortcutPlatform;
   const steeringShortcut = keybindingDisplayParts("Alt+Enter", platform).join("+");
@@ -250,9 +251,23 @@ export function ComposerToolbar({
             tooltip={t("chat.stopGenerating")}
             ariaLabel={t("chat.stopGenerating")}
             disabled={!stopAllowed}
-            onClick={() => void abort()}
+            onClick={() => void abort().catch((error) => {
+              showToast(error instanceof Error ? error.message : String(error), { variant: "error" });
+            })}
           >
             <IconStop size={14} />
+          </TooltipButton>
+        ) : revisingPlan ? (
+          <TooltipButton
+            type="button"
+            className="btn btn-primary composer-plan-revision"
+            tooltip={t("plan.sendRevision")}
+            data-testid="send-plan-revision"
+            disabled={!hasDraftContent || sendBlocked || !modelReady}
+            onClick={() => void submit()}
+          >
+            <span>{t("plan.sendRevision")}</span>
+            <IconArrowUp size={16} aria-hidden="true" />
           </TooltipButton>
         ) : (
           <TooltipButton

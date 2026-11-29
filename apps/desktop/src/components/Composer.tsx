@@ -13,15 +13,15 @@ import type {
   PermissionMode,
 } from "@pi-desktop/shared";
 import {
+  imageGenerationBindings,
   initialThinkingLevelForBinding,
   initialThinkingLevelForUnmatchedModel,
-  imageGenerationBindings,
-  isImageGenerationModel,
+  isImageOnlyChatModel,
   normalizeLargePasteThreshold,
 } from "@pi-desktop/shared";
 import { useAppStore } from "../stores/app-store";
 import { latestTurnContextInspector } from "../lib/latest-turn-context";
-import { isActivePlanExecution } from "../lib/plan-mode-state";
+import { isActivePlanExecution, pendingRevisionPlan } from "../lib/plan-mode-state";
 import { headAsk, queuedAskCount } from "../lib/pending-asks";
 import type { QueuedPrompt } from "../lib/queued-prompts";
 import { composerModelDisplayName, sameComposerModelId } from "../lib/composer-models";
@@ -33,6 +33,7 @@ import { ComposerAutocomplete } from "./ComposerAutocomplete";
 import { AskToolCard } from "./AskToolCard";
 import { PlanApprovalBar } from "./PlanApprovalBar";
 import { TaskDock } from "./TaskDock";
+import { ComposerSubagents } from "../features/chat/composer/ComposerSubagents";
 import { ModeRunStatusBar } from "../features/modes/ModeRunStatusBar";
 import {
   COMPOSER_MAX_VISIBLE_ROWS,
@@ -78,6 +79,7 @@ export function Composer({
 }) {
   const { t } = useTranslation();
   const sendPrompt = useAppStore((s) => s.sendPrompt);
+  const sendPlanRevision = useAppStore((s) => s.sendPlanRevision);
   const steerPrompt = useAppStore((s) => s.steerPrompt);
   const removeQueuedPrompt = useAppStore((s) => s.removeQueuedPrompt);
   const moveQueuedPrompt = useAppStore((s) => s.moveQueuedPrompt);
@@ -142,6 +144,12 @@ export function Composer({
   const planCheckpoint = useAppStore((s) =>
     s.activeSessionId ? s.planCheckpoints[s.activeSessionId] : undefined,
   );
+  const pendingPlan = useAppStore((s) =>
+    s.activeSessionId ? s.pendingPlans[s.activeSessionId] : undefined,
+  );
+  const approvalPending = planCheckpoint?.status === "pending";
+  const revisionPlan = pendingRevisionPlan(activeSessionSummary, planCheckpoint, pendingPlan);
+  const approvalBlocksInput = approvalPending && !revisionPlan;
   const pendingAsk = useAppStore((s) =>
     headAsk(s.pendingAsks, s.activeSessionId),
   );
@@ -175,7 +183,7 @@ export function Composer({
     prefill,
     t,
     invalidateComposerTransforms,
-    inputBlocked: planCheckpoint?.status === "pending" || nativeInputBlocked,
+    inputBlocked: approvalBlocksInput || nativeInputBlocked,
   });
   const {
     ref,
@@ -211,13 +219,12 @@ export function Composer({
     draft,
   });
 
-  const approvalPending = planCheckpoint?.status === "pending";
   const largePasteThreshold = normalizeLargePasteThreshold(
     settings?.largePasteThreshold,
   );
   const attachments = useComposerAttachments({
-    inputBlocked: approvalPending || nativeSession,
-    attachmentsAllowed,
+    inputBlocked: approvalBlocksInput || nativeSession,
+    attachmentsAllowed: attachmentsAllowed && !approvalPending,
     activeSessionId,
     draftKey,
     largePasteThreshold,
@@ -247,9 +254,10 @@ export function Composer({
   } = attachments;
   const executionActive = isActivePlanExecution(planCheckpoint);
   const runActive = isRunning || executionActive;
-  const inputBlocked = approvalPending || pasting || nativeInputBlocked;
+  const inputBlocked = approvalBlocksInput || pasting || nativeInputBlocked;
   const controlsBlocked = approvalPending || nativeSession || !sessionAllows(capabilitySession, "canConfigureModel");
-  const sendBlocked = approvalPending || pasting || nativeInputBlocked;
+  // SubmitPlan terminates its turn. Wait for its terminal event before starting the revision.
+  const sendBlocked = inputBlocked || (Boolean(revisionPlan) && isRunning);
   // Edit returns one queued row to the composer. The row is removed and its
   // captured draft becomes the input, so the input must be empty first: the
   // live read is the only current source (the draft cache is not per keystroke).
@@ -263,7 +271,7 @@ export function Composer({
   const placeholderKeys = PLACEHOLDER_KEYS[variant];
   const placeholderKey =
     placeholderKeys[placeholderIndex % placeholderKeys.length] ?? placeholderKeys[0];
-  const placeholderText = t(placeholderKey);
+  const placeholderText = t(revisionPlan ? "plan.revisionPrompt" : placeholderKey);
 
   const textareaMetricsRef = useRef<{ lineHeight: number; verticalChrome: number } | null>(null);
   const appliedHeightRef = useRef<number | null>(null);
@@ -349,6 +357,9 @@ export function Composer({
     settings,
     providers,
     recentModels,
+    // Discovery metadata decides image-only exclusion, matching the model
+    // menu and canSend below (#2253).
+    discovered: providers.flatMap((candidate) => providerModels[candidate.id] ?? []),
   });
   const provider = providers.find(candidate => candidate.id === selectedModel.providerId);
   const modelId = selectedModel.modelId;
@@ -411,7 +422,14 @@ export function Composer({
     : !!provider &&
       provider.enabled &&
       !!modelId &&
-      !isImageGenerationModel(imageGenerationCandidates, provider.id, modelId) &&
+      // Same eligibility session launch enforces: the discovered/catalog row's
+      // output modalities decide, so canSend and launch cannot disagree (#2253).
+      !isImageOnlyChatModel(
+        imageGenerationCandidates,
+        provider.id,
+        modelId,
+        selectedModelInfo,
+      ) &&
       (provider.hasSecret || provider.authKind === "none");
   const enterToSend = settings?.enterToSend ?? true;
   const hasDraftContent = Boolean(value.trim() || activeFileReferences.length);
@@ -443,12 +461,12 @@ export function Composer({
     modelReady,
     invalidateComposerTransforms,
     sendBlocked,
-    localCommandsAllowed: localToolsAllowed,
+    localCommandsAllowed: localToolsAllowed && !approvalPending,
     steeringAllowed: sessionAllows(capabilitySession, "canSteer"),
     pasting,
     activeFileReferences,
     t,
-    sendPrompt,
+    sendPrompt: revisionPlan ? (content, draft) => sendPlanRevision(revisionPlan, content, draft) : sendPrompt,
     steerPrompt,
     sendQueuedNow,
     queuedPrompts,
@@ -468,7 +486,7 @@ export function Composer({
   // leave history browsing before the draft is cleared.
   const submitFromComposer = (steering?: boolean) => {
     inputHistory.exitBrowsing();
-    return submit(steering);
+    return submit(revisionPlan ? false : steering);
   };
 
   // Keep the legacy listener for already-started or IPC-owned Dictation, but
@@ -489,8 +507,9 @@ export function Composer({
     value,
     cursor,
     composing,
-    enabled: !inputBlocked && localToolsAllowed,
-    agentsEnabled: mode === "agent",
+    enabled: !inputBlocked && !approvalPending && localToolsAllowed,
+    agentsEnabled: mode !== "plan" && mode !== "goal",
+    agentMode: mode,
     referenceSessionId,
     fileReferencesRef,
     applyEditorDraft,
@@ -499,7 +518,7 @@ export function Composer({
   });
 
   // Plugin draft and attachment actions reach this composer while it takes input.
-  usePluginComposerBridge({ ...draft, inputBlocked, enabled: localToolsAllowed });
+  usePluginComposerBridge({ ...draft, inputBlocked: inputBlocked || approvalPending, enabled: localToolsAllowed });
   // A plugin may have offered one line for this empty draft; it shows in the
   // placeholder layer and `Tab` takes it (ADR 0333).
   const suggestion = useComposerSuggestion();
@@ -574,6 +593,9 @@ export function Composer({
           onDragLeave={onComposerDragLeave}
           onDrop={onComposerDrop}
         >
+          {settings?.subagentStyle === "bar" && activeSessionId && localToolsAllowed && !nativeSession ? (
+            <ComposerSubagents key={activeSessionId} sessionId={activeSessionId} />
+          ) : null}
           {inputFocused ? (
             <ComposerAutocomplete
               anchorRef={composerShellRef}
@@ -594,7 +616,7 @@ export function Composer({
             enterToSend={enterToSend}
             runActive={runActive}
             composerAc={completions.ac}
-            suggestion={suggestion}
+            suggestion={approvalPending ? null : suggestion}
             onPaste={pasteClipboardFiles}
             onAcceptCompletion={completions.acceptCompletion}
             onSubmit={(steering) => void submitFromComposer(steering)}
@@ -644,6 +666,7 @@ export function Composer({
             contextUsage={composerContextUsage ?? null}
             value={value}
             modelReady={modelReady}
+            revisingPlan={Boolean(revisionPlan)}
             sendBlocked={sendBlocked}
             composerTransforms={composerTransforms}
             activeTransformKey={composerTransformController.activeTransformKey}

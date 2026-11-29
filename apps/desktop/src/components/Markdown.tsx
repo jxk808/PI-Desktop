@@ -1,6 +1,7 @@
 import { useChatSessionCapability } from "../hooks/use-chat-session-capability";
 import {
   createContext,
+  createElement,
   Fragment,
   isValidElement,
   memo,
@@ -51,6 +52,7 @@ import {
 import { TooltipButton } from "./ui";
 import { ContextMenu, useContextMenu } from "./ContextMenu";
 import { MarkdownTable } from "./MarkdownTable";
+import { MermaidSvgActions } from "./MermaidSvgActions";
 import { markdownTableData } from "../lib/markdown-table";
 import { PluginBlockRenderer } from "./PluginBlockRenderer";
 import { blockRendererCandidate } from "../lib/block-renderer";
@@ -71,6 +73,7 @@ import { useReferencedImageDataUrl } from "../lib/use-referenced-image-data-url"
 import { absoluteImagePath, remarkLocalImagePaths } from "../lib/markdown-image-paths";
 import { remarkNormalizeWrappedMarkdownLinkDestinations } from "../lib/markdown-link-destinations";
 import { useOpenChatFileRef } from "../hooks/use-preview-target";
+import { directionAttr } from "../lib/text-direction";
 import {
   useChatFileMenuItems,
   type ChatFileMenuTarget,
@@ -291,6 +294,7 @@ function MermaidBlock({ code, ...position }: { code: string } & SourcePositionPr
     [reactId],
   );
   const rootRef = useRef<HTMLDivElement>(null);
+  const svgPreviewRef = useRef<HTMLDivElement>(null);
   const nearViewport = useNearViewport(rootRef);
   const renderedSourceRef = useRef("");
   const [svg, setSvg] = useState("");
@@ -355,6 +359,7 @@ function MermaidBlock({ code, ...position }: { code: string } & SourcePositionPr
           <span>mermaid</span>
         </span>
         <div className="mermaid-block-actions">
+          <MermaidSvgActions svg={!error && !loading ? svg : ""} previewRef={svgPreviewRef} />
           {svg && !error ? (
             <TooltipButton
               type="button"
@@ -397,15 +402,18 @@ function MermaidBlock({ code, ...position }: { code: string } & SourcePositionPr
           <pre className="mermaid-source">
             <code>{code}</code>
           </pre>
-        ) : svg ? (
+        ) : null}
+        {svg && !error ? (
           <div
+            ref={svgPreviewRef}
+            hidden={sourceVisible}
             className={`mermaid-svg${loading ? " refreshing" : ""}`}
             role="img"
             aria-label={t("chat.mermaidDiagram")}
             // Mermaid strict mode output is sanitized again in renderMermaidSvg.
             dangerouslySetInnerHTML={{ __html: svg }}
           />
-        ) : (
+        ) : !sourceVisible ? (
           <div
             className="mermaid-loading"
             role="status"
@@ -415,7 +423,7 @@ function MermaidBlock({ code, ...position }: { code: string } & SourcePositionPr
             <span aria-hidden />
             <span aria-hidden />
           </div>
-        )}
+        ) : null}
       </div>
     </div>
   );
@@ -825,6 +833,72 @@ function VideoBlock({
   );
 }
 
+// #2388: mixed RTL/LTR paragraphs must not take their base direction from the
+// first strong character alone. Each block paragraph picks its direction from
+// the whole text (majority strong script), so a Persian paragraph that opens
+// with an English word still reads right-to-left while embedded English runs,
+// numbers, and code stay left-to-right inside it.
+function textOfChildren(node: unknown): string {
+  if (typeof node === "string") return node;
+  if (typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(textOfChildren).join("");
+  if (
+    node &&
+    typeof node === "object" &&
+    "props" in node &&
+    node.props &&
+    typeof node.props === "object" &&
+    "children" in node.props
+  ) {
+    return textOfChildren(node.props.children);
+  }
+  return "";
+}
+
+// #2635: `text-align: start` follows the element's dir. A physical
+// `text-align: left` inherited from an ancestor (or a platform default)
+// would keep an Arabic-only reply left-aligned even when dir=rtl is set.
+// User message paragraphs already use this logical alignment. Lists also
+// set dir on the ul/ol container so padding-inline-start follows the
+// list's majority script; item-only dir leaves the gutter on the LTR side.
+function bidiDirAndStyle(children: ReactNode, style?: CSSProperties) {
+  return {
+    dir: directionAttr(textOfChildren(children)),
+    style: { ...style, textAlign: "start" as const },
+  };
+}
+
+type BidiTag = "p" | "li" | "ul" | "ol" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote";
+
+function makeBidi<T extends BidiTag>(tag: T) {
+  function BidiElement({
+    children,
+    style,
+    node: _node,
+    ...rest
+  }: ComponentProps<T> & { node?: unknown }) {
+    return createElement(
+      tag,
+      { ...rest, ...bidiDirAndStyle(children, style) },
+      children,
+    );
+  }
+  BidiElement.displayName = `Bidi(${tag})`;
+  return BidiElement;
+}
+
+const BidiParagraph = makeBidi("p");
+const BidiListItem = makeBidi("li");
+const BidiList = makeBidi("ul");
+const BidiOrderedList = makeBidi("ol");
+const BidiHeading1 = makeBidi("h1");
+const BidiHeading2 = makeBidi("h2");
+const BidiHeading3 = makeBidi("h3");
+const BidiHeading4 = makeBidi("h4");
+const BidiHeading5 = makeBidi("h5");
+const BidiHeading6 = makeBidi("h6");
+const BidiBlockquote = makeBidi("blockquote");
+
 const markdownComponents: Components = {
   pre: PreBlock,
   code: InlineCode,
@@ -833,7 +907,19 @@ const markdownComponents: Components = {
   audio: AudioBlock,
   video: VideoBlock,
   table: Table,
+  p: BidiParagraph,
+  li: BidiListItem,
+  ul: BidiList,
+  ol: BidiOrderedList,
+  h1: BidiHeading1,
+  h2: BidiHeading2,
+  h3: BidiHeading3,
+  h4: BidiHeading4,
+  h5: BidiHeading5,
+  h6: BidiHeading6,
+  blockquote: BidiBlockquote,
 };
+
 
 // The grammar the block splitter parses with, plus the renderer-only rewrite
 // of local image paths. `remarkLocalImagePaths` transforms URLs and moves no

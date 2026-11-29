@@ -103,7 +103,7 @@ See [ordered preparation](../../adr/parallel-read-batches.md) and
 | Topic | Decision |
 |---|---|
 | Default mode | Agent |
-| Agent tools | Read / Glob / Grep / Write / Edit / Bash + Computer under an active scope grant + registered plugin tools + optional Jev classifier |
+| Agent tools | Read / Glob / Grep / Write / Edit / Bash + Computer under an active scope grant + registered plugin tools + optional Jev classifier + optional `codemode` |
 | Plan tools | Read / Glob / Grep / BrowserPreview / Bash / SubmitPlan + plugin tools that declare plan-safe actions |
 | Goal tools | Read / Glob / Grep / BrowserPreview / Bash / SubmitGoal + plugin tools that declare plan-safe actions |
 | Plan and Goal hard deny | Write / Edit / Computer / plugin tools without `planSafeActions` / unknown tools / the other kind's submit tool |
@@ -197,6 +197,39 @@ on-demand discovery. Main rejects a selected MCP command without task text or
 an attachment before opening or persisting a turn. See
 `docs/adr/composer-mcp-invocations.md`.
 
+### 2.2 Codemode (ADR codemode-sandbox-boundary)
+
+`codemode` is offered only in Agent mode and only when Settings → Agent
+behavior → Execution enables it (`AppSettings.codemodeEnabled`, off when
+absent). When enabled it is declared with the first request. Its `code` runs
+as the body of an async function in a QuickJS-WASI worker with no Node,
+filesystem, network, timer, or module access.
+
+- `tools.<name>(args)` reaches only the session's currently active tools: core
+  tools plus tools activated through `ToolSearch`, allowed in the current mode.
+  `ToolSearch`, `asktool`, mode/stage control, `new_context`, `Task`,
+  `TaskWait`, `TaskList`, `TaskStop`, and `codemode` are never callable.
+- Every nested call runs through the same preparation, hooks and Host
+  `tools.execute` path as a direct call. Permission modes, approval cards,
+  denials, path rules, file admission, audit and mutation recovery are
+  unchanged. Read, Glob and Grep may overlap; other tools, including Write and
+  Edit, run one at a time. A script that follows a writable `Task` in the same
+  assistant message waits for that delegate before any nested call, as a direct
+  read does. A failed nested call always rejects inside the script.
+- Stop aborts the script and sends `tools.abort` for an in-flight nested Host
+  call. A failed script lists the nested calls that already ran; their side
+  effects are not undone.
+- Limits: 256 MiB VM heap, 64 KiB source, 120 s default and 600 s maximum
+  deadline, 256 nested calls, 10 000 output tokens by default and 50 000 at
+  most (`// @options:` first line), two sandbox workers per sidecar.
+- `models.list()` returns allowlisted metadata only. `models.complete()` uses
+  the session's own model binding, `models.classify()` uses Jev when enabled,
+  and `models.generateImages()` is a nested `GenerateImages` call when that tool
+  is callable. Each physical model request records its own identified usage.
+- Nested calls are recorded as `<callId>/<n>` with `nestedParentToolCallId`;
+  they never set `parentToolCallId` and never re-enter the model context.
+  Delegates never inherit `codemode`.
+
 ## 3. Common Tool Constraints
 
 Every non-interactive workspace execution tool must have:
@@ -269,8 +302,10 @@ before the host sees the call (D273):
 | `Glob` / `Grep` | `pattern` | `query` |
 
 Both spellings are optional in the schema and the runtime requires exactly one;
-a call naming neither fails with `INVALID_ARGUMENT`. When a call carries both,
-the canonical name wins. `Bash.timeout` accepts up to 100000000 in the schema so a
+a call naming neither fails with `INVALID_ARGUMENT`. Several spellings with the
+same value count as one argument. Spellings with different values fail with
+`INVALID_ARGUMENT` before execution, and the message quotes every value, so
+the runtime never silently picks one (D690). `Bash.timeout` accepts up to 100000000 in the schema so a
 millisecond value validates: a value above the honoured 21,600-second ceiling
 is read as milliseconds and converted to seconds, then clamped to 21,600
 seconds (D273 / D329). In-range values, including 600 and 1800, are seconds.
@@ -328,7 +363,13 @@ session gets a scratch directory outside the workspace:
 <data_dir>/scratch/<sessionId>/
 ```
 
-OS clipboard files and images pasted into the composer are materialized by
+Native disk-file pastes retain main-registered live paths and byte sizes; they
+do not copy or read file contents. Native image files within the import bounds
+are the exception: they are copied into session scratch like picker imports so
+vision models receive the image. Subsequent reads of referenced files use
+normal tool permissions. See [local file references](../../adr/composer-local-file-references.md).
+
+Generated clipboard files and images pasted into the composer are materialized by
 Electron main below `<data_dir>/scratch/<sessionId>/pasted/` before their
 paths and metadata are captured as transient composer references. At dispatch,
 main validates the source against the session scratch/project roots. Images are
@@ -606,6 +647,14 @@ Host execution baseline:
 - A command that exits non-zero returns `ok: false`, `isError: true`, and
   `errorCode: TOOL_FAILED` while preserving its `exitCode`, stdout, and stderr
   in `content` so the agent can diagnose the command without blindly retrying.
+- For a parent Agent's ordinary local Bash call at the end of a tool batch,
+  wait up to 10s for the first response. If the command is still running and the
+  session has background capacity, return a `running` snapshot with bounded
+  output and a Bash job reference. Host keeps the same process and its original
+  timeout, and the agent can use `TaskWait` before consuming its results or
+  `TaskStop` after handoff to stop it. No continuation is registered. Gates,
+  patch commands, delegated calls, earlier calls in a batch, and native remote
+  workspaces keep waiting for completion.
 - `runInBackground: true` detaches the command from the turn: the call returns
   `backgroundTaskId` as soon as the shell starts, no timeout applies, and the
   process survives `tools.abort` and `agent.abort`. The host owns the process
@@ -644,23 +693,34 @@ Host execution baseline:
   remembered tab whose side has become empty falls back to the other side. The
   container gates on an active session that allows local tools, the same
   condition the todo dock already used.
-- **A newly started task never steals the tab.** While the tasks panel is not the
-  one on screen, new tasks raise a count badge on its tab; entering that tab
-  clears the badge. Clicking a tab while collapsed also expands the container,
-  because otherwise the click would appear to do nothing.
-- A finished background task is not permanent furniture. Its row lives for a
-  10-second grace window after the renderer observed the task end, so the exit
-  code stays readable, then it leaves the container. A task that had already
-  finished when the renderer first loaded is registry history and never appears.
-  An open output preview pins its row so a log being read cannot vanish
-  underneath it.
+- **A newly started task never steals the tab.** The tasks tab carries a count
+  badge that mirrors the session's live work: it rises when a task starts and
+  falls as tasks end, hiding at zero; entering a tab, collapsing the container,
+  or switching to Todo never changes it (#2632). Clicking a tab while collapsed
+  also expands the container, because otherwise the click would appear to do
+  nothing.
+- A finished background task leaves the container as soon as its end state
+  arrives: the badge falls and the row goes, with no post-exit grace window.
+  Only the row whose output preview is open stays on screen, so a log being read
+  cannot vanish underneath it — and the auto tab rule never switches the panel
+  away from an open read (#2632, #2634). The preview pin ends when its preview
+  leaves the screen — collapse, or the panel on screen becoming Todo — unless
+  the task still runs: a running task's preview survives the switch, so coming
+  back to the tasks tab picks up the same read; a task that ends while hidden
+  takes its pin with it, so a finished row cannot reappear later with no output
+  on screen. The panel that resolves decides, not the remembered choice: a
+  remembered Todo whose side emptied has already fallen back to Tasks, and a
+  read opened there is a visible read that survives the task ending. A task
+  that had already finished when the renderer first loaded is registry history
+  and never appears.
 - **Removal is a view action with a live-task guard.** Only a terminal task
-  (`exited`, `failed`, `stopped`) can be removed; a running task — including one
-  already sent a stop signal, which stays `running` until the supervisor settles
-  it — refuses removal in the state layer, not merely by hiding the control. The
-  host task, its output, and its id are untouched, so the record stays readable
-  by id until the host's own retention drops it. Removal is remembered per
-  session and is not persisted.
+  (`exited`, `failed`, `stopped`) can be removed — in practice the expanded row
+  of a task that just ended, the only ended row the container still shows; a
+  running task — including one already sent a stop signal, which stays
+  `running` until the supervisor settles it — refuses removal in the state
+  layer, not merely by hiding the control. Removing the row closes the open
+  preview. The host task, its output, and its id are untouched, so the record
+  stays readable by id until the host's own retention drops it.
 - **Deleting a session stops its running background tasks.** Archiving does not:
   archiving is a reversible marker, so killing its processes would be a
   destructive side effect. Deletion signals stop and returns — the deletion does
@@ -869,6 +929,21 @@ Builtins: Agent uses `agent`; Plan uses `contract`; Goal is a staged run whose
 `work` stage uses `agent`. A legacy Goal session without a snapshot, and any
 mode id the Host cannot resolve, falls back to `contract` (fail closed).
 
+Prompt admission first claims an existing staged run through the Host and uses
+its persisted snapshot without consulting the current catalog. Editing, removing,
+or making the catalog definition simple does not change an existing run.
+Without a claim, simple custom modes carry the current catalog definition to the
+runtime. An unavailable mode closes the admission turn without persisting a user
+message or invoking the sidecar. Plan-state projection may rename only Agent/Plan
+sessions; an inactive projection preserves Goal and custom-mode identity unless
+a legacy Goal proposal was approved. Live approval and restoration of a pending
+legacy proposal then show Agent; unrelated historical approvals do not rename
+a newly selected staged Goal.
+New Goal/custom sessions pass the catalog snapshot in the single Host creation
+call. Host validation, snapshot storage and session insertion share a transaction;
+a rejected snapshot or failed insert leaves neither an incomplete session nor
+an orphan snapshot. Legacy callers without a snapshot keep their existing behavior.
+
 ### Notes
 - `contract` hard-denies Write/Edit and plugin tools without `planSafeActions` before permission UI; a direct host
   call cannot bypass the matrix. Plugin tools that declare a non-empty list are admitted; the runner still rejects any action outside that list (ADR 0211).
@@ -878,9 +953,14 @@ mode id the Host cannot resolve, falls back to `contract` (fail closed).
   the UI must make that tradeoff visible.
 - `Computer` and scheduled-task tools are available only in the builtin Agent
   mode, never in a user-defined mode.
-- A turn the Host starts by itself for a staged run (loop continuation,
-  `onFail.goto`) evaluates `auto` as `accept-edits`. Turns the user starts, and
-  the turn after an approval, keep the session permission mode.
+- Builtin Goal retains the session permission on its first and subsequent
+  claimed turns, including Host continuation; `auto` is not downgraded.
+  Other Host-started staged turns (loop continuation, `onFail.goto`) continue
+  to evaluate `auto` as `accept-edits`. User and approval turns retain the
+  session permission. Narrower turn ceilings and external-path checks remain.
+- After Goal input resets to Agent, its active Host-owned claim still selects
+  the run snapshot and stage policy. Ordinary Agent work does not inherit an
+  unclaimed Goal. An explicit Plan selection retains contract hard denies.
 - allow-session is remembered per toolName for the active session only
 - Session grants follow `sessionId` across project-tab switches and are never
   inherited by another session or Temporary conversation
@@ -1031,3 +1111,7 @@ the supervisor's process-tree cleanup and reports its actual settled outcome
 or a still-running snapshot with stopRequested. The model's reads and desktop
 reads do not consume each other's logs. Retention and Host restart still bound
 how long a finished ID can be queried.
+
+On macOS, if exit cleanup is denied after the Host successfully signalled the
+group and reaped the child, it briefly checks whether the process group still
+exists. Only a confirmed disappearance clears that denial.

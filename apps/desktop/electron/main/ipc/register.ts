@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { dialog, shell, type BrowserWindow, type IpcMain, type IpcMainInvokeEvent } from "electron";
-import { err, ErrorCodes, IPC, ok, type LifecycleDialogChoice, type Result } from "@pi-desktop/shared";
+import { err, ErrorCodes, IPC, ok, type LifecycleDialogChoice, type ModelInfo, type Result } from "@pi-desktop/shared";
 import type { AgentHostBridge } from "../agent-host-bridge";
 import type { AgentSidecar } from "../agent-sidecar";
 import type { HostProcess } from "../host-process";
@@ -23,6 +23,7 @@ import { registerComputerIpc } from "./computer-ipc";
 import { registerJevIpc } from "./jev-ipc";
 import { registerModesIpc } from "./modes-ipc";
 import type { ModeServices } from "../runtime/mode-services";
+import { enabledModeSkills } from "../runtime/mode-skills";
 import { registerProviderIpc } from "./provider-ipc";
 import { registerCodexBatchIpc } from "./codex-batch-ipc";
 import { registerScheduledIpc } from "./scheduled-ipc";
@@ -48,6 +49,8 @@ import type { LiveVoiceWidget } from "../live-voice/widget-window";
 import type { IpcRegistrar } from "./types";
 import type { createTraySessions } from "../tray-sessions";
 import type { createTaskbarUnreadBadge } from "../taskbar-unread-badge";
+
+import { registerLanWebUiIpc } from "../lan-webui/ipc";
 
 export type RegisterIpcDependencies = {
   isQuitting: () => boolean;
@@ -75,6 +78,7 @@ export type RegisterIpcDependencies = {
   ) => void;
   /** The shell's answer to a composer suggestion it was offered (ADR 0333). */
   settleComposerSuggestion: (answer: ComposerSuggestionAnswer) => boolean;
+  dropPluginFile: (payload: unknown) => Promise<import("@pi-desktop/shared").ComposerPastedFile | null>;
   activeUserSubagentDocuments: (...args: any[]) => Promise<any>;
   disabledBuiltinSubagents: () => Promise<string[]>;
   disabledBuiltinSkills: () => Promise<string[]>;
@@ -117,6 +121,7 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     setNotificationViewingSessionId,
     setActivePluginSession,
     settleComposerSuggestion,
+    dropPluginFile,
     getPluginLauncherWindow,
     togglePluginLauncher,
     openPluginMarket,
@@ -309,6 +314,7 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
   });
   registerSettingsIpc({
     registrar,
+    sendToRenderer,
     getHost,
     getSidecar,
     dataDir,
@@ -348,7 +354,14 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
   });
   registerCodexBatchIpc({ registrar, automation: codexBatchAutomation });
   registerJevIpc({ registrar, logger });
-  registerModesIpc({ registrar, catalog: dependencies.modeServices.catalog, runs: dependencies.modeServices.runs });
+  registerModesIpc({
+    registrar,
+    catalog: dependencies.modeServices.catalog,
+    runs: dependencies.modeServices.runs,
+    // Opening a mode's `skills/` folder is the only path this feature hands to
+    // the OS, and the path is the one the catalog derived for that mode id.
+    openPath: (path) => shell.openPath(stripWinLongPrefix(path)),
+  });
   registerComputerIpc({ registrar, getHost, publishGrant: publishComputerGrant });
   registerWorktreeIpc({
     registrar,
@@ -367,6 +380,7 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     optionalWorkspaceRoot,
     activeUserSkills,
     disabledBuiltinSkills: runtimeDisabledBuiltinSkills,
+    modeSkills: (mode) => enabledModeSkills(dependencies.modeServices.catalog, mode).catch(() => []),
     pluginActiveInProject,
     loadComposerTemplatesCached,
   });
@@ -454,6 +468,8 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     activeTurns,
     completionNoticeTurns,
     recordTurnStart,
+    observePersistedUserMessage: dependencies.observePersistedUserMessage,
+    scheduledRunsBySession,
     isTurnDispatchable,
     activeTurnUsages,
     approvedExecutionIdsBySession,
@@ -501,6 +517,7 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
 
 
   registerSkillsIpc({
+    modeCatalog: dependencies.modeServices.catalog,
     registrar,
     getHost,
     searchSkillMarket,
@@ -535,6 +552,7 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     getPluginPanelTheme,
     setActivePluginSession,
     settleComposerSuggestion,
+    dropPluginFile,
   });
   registerPluginLauncherIpc({
     registrar,
@@ -576,9 +594,7 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
   });
 
   registerStartupAnimationIpc({ registrar, dataDir, stripWinLongPrefix });
-
-
-  return async (channel: string, args: readonly unknown[] = []) => {
+  const invokeInternal = async (channel: string, args: readonly unknown[] = []) => {
     const handler = ipcHandlers.get(channel);
     if (!handler) {
       throw Object.assign(new Error(`IPC channel is not available to external agents: ${channel}`), {
@@ -587,4 +603,33 @@ export function registerIpcHandlers(dependencies: RegisterIpcDependencies) {
     }
     return handler(...args);
   };
+
+  registerLanWebUiIpc({
+    registrar,
+    dataDir,
+    sendToRenderer,
+    log: (level, message, data) => logger.app("runtime", level, message, data === undefined ? undefined : { data }),
+    workspace: {
+      getHost,
+      getBridge: () => getAgentHostBridge(),
+      invoke: (channel, args) => invokeInternal(channel, args),
+      acquireSessionOperation,
+      readCachedModels: async (providerId) => {
+        const result: { models: ModelInfo[] } = await invokeInternal(IPC.invoke.providersListModels, [{ providerId, source: "cache" }]);
+        return result.models;
+      },
+      channels: {
+        sessionCreate: IPC.invoke.sessionCreate,
+        sessionConfigure: IPC.invoke.sessionConfigure,
+        sessionRename: IPC.invoke.sessionRename,
+        projectGroupRename: IPC.invoke.projectGroupRename,
+        agentAbort: IPC.invoke.agentAbort,
+        toolResolvePermission: IPC.invoke.toolResolvePermission,
+      },
+      activeTurns,
+      isTurnDispatchable,
+    },
+  });
+
+  return invokeInternal;
 }

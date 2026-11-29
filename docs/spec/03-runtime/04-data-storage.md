@@ -1,4 +1,4 @@
-# 04. Data Storage (Schema v28)
+# 04. Data Storage (Schema v35)
 
 ### Project path aliases (#2148)
 
@@ -91,6 +91,22 @@ with sessions is omitted from `detachedPaths` and remains readable as a standalo
 legacy group; removing a root from group membership never deletes sessions or files.
 Existing path projects are projected as legacy single-root groups at read time;
 their path-scoped memory and filesystem instructions remain readable.
+Replacing the sole root of a legacy or stored single-root group is an explicit
+project relocation, not a detach, only when the old root no longer exists on
+disk. The host retains the original project id and updates its canonical path
+in the same transaction as the group edit, moves the old path's
+`projectMemory` key and bound scheduled-task `workspacePath`, and absorbs only
+an empty target project row. Existing chats and scheduled tasks therefore
+retain their owner. A target that already owns chats, tasks, or memory blocks
+the edit without changing either project. When the old root still exists, the
+edit is an ordinary swap: the old project keeps its chats, tasks, and memory
+and stays readable as a standalone project. The two-step repair (#1869) is
+covered too: after the replacement was first saved next to the missing root,
+an edit that leaves only the replacement relocates the missing root's project
+onto it when exactly one removed root is missing on disk and owns chats, tasks,
+or memory and the replacement's project owns none; the stored group id is kept.
+Otherwise, and for removed roots that still exist, multi-root detachment keeps
+the existing standalone-project behavior.
 5. **Plan/Goal checkpoints are immutable host artifacts** with recorded path,
    hash, and size; the existing approval row also carries execution fields.
    Startup interruption is the process-epoch fence and no work is replayed.
@@ -434,7 +450,9 @@ Rules:
   message. When the bound model requires DeepSeek-style reasoning replay,
   `details.retainedReasoning` may hold a bounded list of prior thinking turns
   (text + thinking only) so post-compaction Completions requests can echo
-  usable reasoning without restoring tool-call pairs (ADR 0256 / #296). If the active message crossed the retention limit it is stored in
+  usable reasoning without restoring tool-call pairs (ADR 0256 / #296). Only
+  completed turns are harvested: an `error`, `aborted`, or `deferred` assistant
+  is left out, as it is from the rebuilt context. If the active message crossed the retention limit it is stored in
   marked, truncated form; the original message lines stay complete and
   authoritative for UI/diagnostics. An automatic compaction failure may store
   `details.fallback = "retained_tail"` and a short recovery summary instead of
@@ -680,6 +698,7 @@ CREATE TABLE models (
   source            TEXT NOT NULL DEFAULT 'user',  -- bundled | discovered | user
   capabilities_json TEXT NOT NULL DEFAULT '[]',
   context_window    INTEGER,
+  reported_context_window INTEGER,
   max_output_tokens INTEGER,
   deprecated        INTEGER NOT NULL DEFAULT 0,
   discovery_state   TEXT CHECK (discovery_state IN ('published', 'unlisted')),
@@ -691,6 +710,10 @@ CREATE TABLE models (
 Refresh (spec 13 §6/§9) upserts `discovered` rows and **never overwrites
 `source='user'`** rows. Recent-model MRU stays in `kv(cache)` — it is a
 bounded display list, not relational data.
+
+Schema v34 adds nullable `models.reported_context_window` for a limit explicitly
+reported by the endpoint. The backed-up migration preserves the display cache
+and leaves the new field unknown until the next successful discovery refresh.
 
 Schema v25 adds nullable `discovery_state`, distinct from metadata deprecation.
 The v24 upgrade backs up first, adds the field transactionally, and marks
@@ -864,11 +887,21 @@ CREATE TABLE turns (
   output_tokens INTEGER NOT NULL DEFAULT 0,
   usage_json    TEXT,                            -- full provider usage (cached breakdown, …)
   started_at    INTEGER NOT NULL,
-  ended_at      INTEGER
+  ended_at      INTEGER,
+  permission_ceiling TEXT CHECK (permission_ceiling IN ('ask', 'accept-edits', 'auto'))
 );
 CREATE INDEX idx_turns_session ON turns(session_id, started_at DESC);
 CREATE INDEX idx_turns_ended_at ON turns(ended_at DESC);
 ```
+
+`permission_ceiling` (schema v35) is the remote permission ceiling a turn was
+admitted under (remote-control security §4.3), written by `session.beginTurn`
+when its caller passes `permissionCeiling`. Every tool decision that names the
+turn, or that names none while the turn is the session's running turn, uses the
+stricter of the current session mode and this ceiling. The row keeps it after
+the turn ends so delegated work started by the turn stays bound. NULL means no
+ceiling. A ceiling that cannot be recorded ends the new turn with
+`PERMISSION_CEILING_UNAVAILABLE` and the turn never runs.
 
 ### 4.6a plan_approvals — immutable checkpoint and execution fields (schema v11)
 
@@ -971,7 +1004,9 @@ CREATE TABLE turn_queue (
   position         INTEGER NOT NULL,
   priority         INTEGER,
   voice_origin_json TEXT,
-  created_at       INTEGER NOT NULL
+  created_at       INTEGER NOT NULL,
+  start_goal       INTEGER NOT NULL DEFAULT 0 CHECK (start_goal IN (0, 1)),
+  permission_ceiling TEXT CHECK (permission_ceiling IN ('ask', 'accept-edits', 'auto'))
 );
 CREATE INDEX idx_turn_queue_session ON turn_queue(session_id, position);
 CREATE UNIQUE INDEX idx_turn_queue_idempotency
@@ -1806,6 +1841,12 @@ truncating at a guessed position.
   session `/fast` switch, defaulting to `0` for every existing session. Forks
   copy it; scheduled runs and delegated workers start at `0`. The migration
   keeps a v26 backup.
+- **Schema v35 is additive.** It adds nullable `turns.permission_ceiling` and
+  `turn_queue.permission_ceiling` (ADR turn-permission-ceiling). Existing turns
+  keep NULL. A queue entry persisted before v35 recorded its admitted mode but
+  not whether a ceiling bound it, so the migration uses that mode (`ask` for an
+  unrecognized value) as its ceiling: a restored remote entry cannot start
+  broader than it was admitted. The migration keeps a v34 backup.
 - **Schema v14 is additive.** It adds nullable `sessions.deleted_at`, the
   partial deletion index, and `session_import_origins`. Existing sessions stay
   active and have no origin rows. The migration runs in the same guarded
@@ -1981,6 +2022,17 @@ and host error, so one unclassifiable head cannot starve every session's writes
 (D656). A restarted host is a new generation and retries the head at once.
 Quarantined appends are never replayed automatically, and `session.delete`
 drops that session's quarantined appends too.
+Before archiving, the outbox saves the rejection reason, timestamp, and a
+unique transfer ID with the queued snapshot. It removes that snapshot only
+after the dead-letter file has been replaced successfully. On restart, a
+pending transfer finishes using the same ID, even without a host. A later
+enqueue with the same message key remains independent.
+Every outbox and dead-letter snapshot, including an empty array, is written
+to its sibling temporary file before replacing the committed file by rename.
+Interrupted writes leave the previous committed snapshot readable; a failed
+replacement rejects the persistence operation instead of reporting success.
+This prevents process termination during clearing from truncating recovery
+files. Existing corrupt files still fail closed without rewriting their bytes.
 When the 1024-entry cap remains
 full after a flush attempt, enqueue logs the rejected key/session and rejects;
 it does not report that entry as queued. Generic foreign-key errors are not
@@ -2129,5 +2181,78 @@ Gate results record the stage, action, outcome and bounded evidence. At most
 one open run exists per session. Restart clears in-flight claims and pauses
 those runs without replaying work. Deleting a session cascades its run records.
 
-Host-started turns evaluate Auto as Accept edits. A run's original snapshot
-remains authoritative even when its source file changes.
+Host-started custom modes evaluate Auto as Accept edits; builtin Goal retains
+the selected session permission. A run's original snapshot remains authoritative
+even when its source file changes or its input preference returns to Agent.
+
+### Active elapsed time and queued Goal intent (schema 30)
+
+The backed-up, transactional v29-to-v30 migration adds `mode_runs.elapsed_ms`
+(nonnegative safe integer, default 0), `mode_runs.active_since_ms` (nullable epoch
+milliseconds), and `turn_queue.start_goal` (boolean integer, default 0).
+Fresh databases use the same column definitions. Existing rows and queue order
+are preserved; old timestamps are never interpreted as active work.
+
+Run saves checkpoint the persisted clock under the same revision CAS. Running
+time accumulates; waiting, pause, budget exhaustion, completion and stop freeze
+it. Repeated settlement cannot charge twice. Startup pauses Running rows even
+between claims, clears active intervals, keeps only checkpointed elapsed time,
+and does not count offline time or replay execution.
+
+`start_goal` is explicit new-Goal input intent, not an execution permission.
+It round-trips with the existing queue identity and participates in idempotency;
+legacy queue rows remain ordinary input. Restored work is still held until a
+controller attaches. Replacement preserves old run accounting independently.
+
+### Structured completion reports (schema 31)
+
+A backed-up transactional v30-to-v31 migration adds nullable
+`mode_runs.completion_report_json`. Fresh databases and upgrades through earlier
+mode migrations use the same structure; an already-present column is retained.
+Existing elapsed time, Goal queue intent, accounting and immutable snapshots
+are preserved. The migration backup precedes the column and version stamp.
+The existing wait-reason CHECK is widened transactionally by a lossless table
+replacement. All columns, indexes, triggers and child gate rows are retained;
+foreign keys are checked and enforcement restored, including on rollback.
+
+The optional wire `completionReport` retains the last bounded model-submitted
+criterion outcomes, evidence, remaining work and blocker reason. It is not an
+independent verification of their truth. Missing legacy reports remain absent.
+The report is saved under the existing run revision CAS with its gate/state
+transition. A blocked report stores `waiting/blocked`, not `finished`; settlement
+releases the claim without autonomous continuation. Startup retains that wait
+and report rather than replaying work. A completed report never bypasses gates.
+
+### Custom session mode identifiers (schema 32)
+
+The backed-up transactional v31-to-v32 migration removes a retained builtin-only
+`sessions.mode` CHECK so upgraded databases accept the same validated custom mode
+ids as fresh databases. It preserves the actual table's other columns and checks,
+all session data, indexes, triggers, views, and referencing child records. Foreign
+keys are checked before commit; connection settings are restored on success or
+rollback. An already-unconstrained table is not rebuilt, and reopening schema 32
+does not repeat the migration. Earlier supported mode schemas upgrade through
+their existing migrations first. Host mode-id, snapshot, and permission validation
+is unchanged. Older binaries reject schema 32; rollback uses the retained
+`pi.sqlite.v31.bak` rather than deleting user data.
+
+### Retired independent Goal storage (schema 33)
+
+Before the v32-to-v33 transaction, the Host verifies a `pi.sqlite.v32.bak`
+backup. The transaction retires only the obsolete
+`turn_execution_snapshot` trigger from the withdrawn independent Goal
+implementation. Its `turn_execution`, `goal_turns`, and `session_goals` tables,
+records, indexes, and other triggers remain intact; no new turns are written to
+that archived execution ledger. A custom mode can then start and finish a turn
+without being copied into its builtin-only mode CHECK.
+
+That historical candidate also used schema 32. The new migration therefore
+checks the actual sessions definition again and reuses the schema-32 repair
+when its builtin-only CHECK remains. Already-unconstrained sessions are not
+rebuilt. Foreign-key validation precedes commit, failures roll back both the
+trigger retirement and any table replacement, and connection PRAGMAs are
+restored on all exit paths. Earlier supported versions follow their existing
+upgrade chain first. Reopening schema 33 does not repeat the repair or replace
+the backup. Mode snapshots, permissions, and staged-run contracts are unchanged.
+Older Host binaries reject schema 33; retain the compatible backup rather than
+deleting application data or manually lowering the version marker.

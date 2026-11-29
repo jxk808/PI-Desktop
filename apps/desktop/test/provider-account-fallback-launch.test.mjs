@@ -19,10 +19,11 @@ test("launch authorizes only compatible enabled account fallbacks, in wrapped or
       bundle: true, platform: "node", format: "esm", packages: "external", nodePaths: [join(root, "apps/desktop/node_modules")] });
     const { createSessionLaunchRuntime } = await import(pathToFileURL(output).href);
     const row = (id, overrides = {}) => ({ id, name: id, vendorKey: "fixture-vendor", authKind: "oauth", hasOauth: true,
-      enabled: true, apiStyle: "chat_completions", baseUrl: "https://fixture.invalid/v1", models: [{ id: "fixture-model" }], ...overrides });
+      enabled: true, apiStyle: "chat_completions", baseUrl: "https://fixture.invalid/v1", models: [{ id: "fixture-model", thinkingLevels: [] }], ...overrides });
     const providers = [row("before"), row("selected"), row("next"), row("disabled", { enabled: false }),
       row("other-vendor", { vendorKey: "other" }), row("other-model", { models: [{ id: "other" }] }),
-      row("unavailable"), row("different-endpoint"), row("different-headers", { headers: { "X-Account": "other" } })];
+      row("unavailable"), row("different-endpoint"), row("different-headers", { headers: { "X-Account": "other" } }),
+      row("different-thinking", { models: [{ id: "fixture-model", thinkingLevels: ["off"] }] })];
     const shell = { id: "bash", label: "Bash", dialect: "posix", available: true, isDefault: true };
     const bindings = [];
     const calls = [];

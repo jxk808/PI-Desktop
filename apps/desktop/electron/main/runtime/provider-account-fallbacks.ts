@@ -1,9 +1,11 @@
 import {
   capabilitiesFromModelConfig,
   compatibleOAuthAccount,
+  modelConfigWithBinding,
   optionalProviderHeaders,
   type RuntimeProviderConfig,
 } from "@pi-desktop/agent-runtime";
+import type { ModelBinding } from "@pi-desktop/shared";
 import { OAUTH_AUTH_KIND } from "../oauth";
 import type { VendorOAuth } from "../oauth";
 import { catalogModelConfigFor, type ModelsDevCatalog } from "../models-dev-catalog";
@@ -15,8 +17,9 @@ export async function resolveProviderAccountFallbacks(input: {
   providers: RuntimeProvider[];
   vendorOAuth: Pick<VendorOAuth, "bindingFor">;
   catalog: ModelsDevCatalog;
+  bindingForModel: (row: Pick<RuntimeProvider, "models">, modelId: string) => ModelBinding | undefined;
 }): Promise<RuntimeProviderConfig[]> {
-  const { primary, providers, vendorOAuth, catalog } = input;
+  const { primary, providers, vendorOAuth, catalog, bindingForModel } = input;
   const vendor = primary.vendorKey?.trim().toLowerCase();
   if (!vendor || primary.authKind !== OAUTH_AUTH_KIND || primary.extensionAgentKey) return [];
   const selected = providers.findIndex((row) => row.id === primary.id);
@@ -33,9 +36,11 @@ export async function resolveProviderAccountFallbacks(input: {
     if (!binding) continue;
     const apiStyle = binding.apiStyle ?? row.apiStyle;
     const baseUrl = binding.baseUrl ?? row.baseUrl;
-    const modelConfig = binding.modelConfig ?? catalogModelConfigFor(catalog, {
+    const catalogConfig = binding.modelConfig ?? catalogModelConfigFor(catalog, {
       providerId: row.id, vendorKey: row.vendorKey, baseUrl, apiStyle, modelId: primary.modelId,
     });
+    const storedModel = bindingForModel(row, primary.modelId);
+    const modelConfig = storedModel ? modelConfigWithBinding(catalogConfig, storedModel) : catalogConfig;
     const capabilities = capabilitiesFromModelConfig(modelConfig);
     const candidate: RuntimeProviderConfig = {
       id: row.id,

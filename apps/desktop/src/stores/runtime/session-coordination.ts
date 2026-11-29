@@ -192,10 +192,11 @@ export function createSessionCoordination({
       };
       if (!commit.activated) return shared;
       return {
-        ...switchWorkPanelSession(current, summary.id),
+        ...switchWorkPanelSession(current, summary.id, summary),
         ...shared,
         ...retainSessionPane(current, summary.id, messages),
         activeSessionId: summary.id,
+        selectingSessionId: undefined,
         messages,
         page: "chat" as const,
         isRunning: false,
@@ -255,7 +256,7 @@ export function createSessionCoordination({
       };
       if (!commit.activated) return shared;
       return {
-        ...switchWorkPanelSession(current, summary.id),
+        ...switchWorkPanelSession(current, summary.id, summary),
         ...shared,
         ...retainSessionPane(current, summary.id, messages),
         activeSessionId: summary.id,
@@ -289,6 +290,7 @@ export function createSessionCoordination({
       settings,
       providers: state.providers,
       recentModels: state.recentModels,
+      discovered: state.providers.flatMap((candidate) => state.providerModels[candidate.id] ?? []),
     });
     const defaultProvider = state.providers.find(
       (provider) => provider.id === inherited.providerId,

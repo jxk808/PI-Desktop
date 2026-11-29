@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/image/readme/logo.png" alt="PI-Desktop" width="108" />
+<img src="docs/public/readme/logo.png" alt="PI-Desktop" width="108" />
 
 # PI-Desktop
 
@@ -29,7 +29,7 @@ Local-first · Model-agnostic · Plugin-powered · macOS / Windows / Linux
 
 <br />
 
-<img src="docs/image/readme/home.webp" alt="PI-Desktop" width="94%" />
+<img src="docs/public/readme/home.webp" alt="PI-Desktop" width="94%" />
 
 <br />
 
@@ -37,7 +37,7 @@ Local-first · Model-agnostic · Plugin-powered · macOS / Windows / Linux
 
 </div>
 
-> **Current release line: 0.22.x (Early Preview).**
+> **Current release line: 0.24.x.**
 
 ---
 
@@ -325,7 +325,7 @@ Workers are full PI-Desktop sessions:
 
 <td width="50%">
 
-<img src="docs/image/readme/session-orchestrator-overview.png" alt="Session Orchestrator" />
+<img src="docs/public/readme/session-orchestrator-overview.webp" alt="Session Orchestrator" />
 
 <p align="center"><sub>Coordinate multiple Worker Sessions from one parent Session</sub></p>
 
@@ -333,7 +333,7 @@ Workers are full PI-Desktop sessions:
 
 <td width="50%">
 
-<img src="docs/image/readme/session-orchestrator-worker.png" alt="Worker Session" />
+<img src="docs/public/readme/session-orchestrator-worker.webp" alt="Worker Session" />
 
 <p align="center"><sub>Each Worker remains a full, inspectable Session</sub></p>
 
@@ -379,6 +379,24 @@ You can:
 
 ---
 
+## Continue from your phone
+
+Leave PI-Desktop running and pick up the same work from a phone, tablet, or another computer's browser on the same network.
+
+* Turn on **Settings → System → LAN WebUI** — it is off by default
+* Pair a browser by scanning a QR code or entering a one-time 6-digit code
+* Browse, search, and organize projects and sessions
+* Start a new session, send messages with files or images, queue prompts, or stop generation
+* Use **Attach files** in the composer; up to 5 files, 10 MiB each and 20 MiB per message
+* Switch the model for the next turn and answer the agent's ordinary questions
+* Remove a paired device or turn the service off at any time
+
+In **Settings → System → LAN WebUI → Devices**, turn on **Tool approvals** beside a trusted device. That browser can choose **Allow once** or **Deny** for Bash, Write, and Edit requests in work it started. Plan / Goal approvals stay on Desktop. Using the WebUI never switches the project or session open on Desktop.
+
+> **LAN only.** Traffic uses plain HTTP on your local network. PI-Desktop never opens router ports or sets up a tunnel.
+
+---
+
 ## See what the agent is doing
 
 <table>
@@ -386,7 +404,7 @@ You can:
 
 <td width="50%">
 
-<img src="docs/image/readme/chat_en.png" alt="PI-Desktop Session" />
+<img src="docs/public/readme/chat_en.webp" alt="PI-Desktop Session" />
 
 <p align="center"><sub>Persistent Sessions instead of disposable chats</sub></p>
 
@@ -394,7 +412,7 @@ You can:
 
 <td width="50%">
 
-<img src="docs/image/readme/model_en.png" alt="PI-Desktop Model" />
+<img src="docs/public/readme/model_en.webp" alt="PI-Desktop Model" />
 
 <p align="center"><sub>Switch models and reasoning levels inside the Session</sub></p>
 
@@ -406,7 +424,7 @@ You can:
 
 <td width="50%">
 
-<img src="docs/image/readme/plugins_en.png" alt="PI-Desktop Plugins" />
+<img src="docs/public/readme/plugins_en.webp" alt="PI-Desktop Plugins" />
 
 <p align="center"><sub>A plugin marketplace that extends both the agent and the desktop</sub></p>
 
@@ -414,7 +432,7 @@ You can:
 
 <td width="50%">
 
-<img src="docs/image/readme/addmodel_en.png" alt="PI-Desktop Providers" />
+<img src="docs/public/readme/addmodel_en.webp" alt="PI-Desktop Providers" />
 
 <p align="center"><sub>Connect your own provider, gateway, or local model</sub></p>
 
@@ -744,7 +762,7 @@ See [LICENSE](LICENSE) for details.
 
 <div align="center">
 
-<img src="docs/image/readme/logo.png" alt="PI-Desktop" width="72" />
+<img src="docs/public/readme/logo.png" alt="PI-Desktop" width="72" />
 
 ## PI-Desktop
 

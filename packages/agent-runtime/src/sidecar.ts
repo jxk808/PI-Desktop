@@ -116,12 +116,19 @@ type RuntimeParams = {
   modeDefinition?: unknown;
   /** Durable host turn ID for the prompt currently being executed. */
   turnId?: string;
+  pluginModelContextEnabled?: boolean;
   thinkingLevel?: SessionThinkingLevel;
   infiniteProviderRetry?: boolean;
+  backgroundJobContinuationEnabled?: boolean;
+  backgroundCompletion?: UiMessage;
   /** Session `/fast` switch AND the model's opt-in, resolved by main (ADR 0334). */
   fastMode?: boolean;
   /** Opt-in TypeSafe classifier credential resolved by Electron main. */
   jevApiKey?: string;
+  /** Set by main only for Agent sessions with computer use switched on. */
+  computerUseEnabled?: boolean;
+  /** Set by main only for Agent sessions with codemode switched on. */
+  codemodeEnabled?: boolean;
   provider: RuntimeProviderConfig;
   providerFallbacks?: RuntimeProviderConfig[];
   commandShell: CommandShellOption;
@@ -261,6 +268,8 @@ async function runtimeFor(
     subagentProviders,
     subagentModelKeys,
     jevApiKey: params.jevApiKey,
+    computerUseEnabled: params.computerUseEnabled === true,
+    codemodeEnabled: params.codemodeEnabled === true,
     projectInstructions: params.projectInstructions,
     customSystemPrompt: params.customSystemPrompt,
     projectMemory: params.projectMemory,
@@ -284,6 +293,7 @@ async function runtimeFor(
     reusable.setPluginSkills(pluginSkills);
     reusable.setCompactionSettings(params.compactionSettings);
     reusable.setInfiniteProviderRetry(params.infiniteProviderRetry === true);
+    reusable.setBackgroundJobContinuationEnabled(params.backgroundJobContinuationEnabled === true);
     reusable.setFastMode(params.fastMode === true);
     reusable.setMode(mode, modeDefinition);
     return reusable;
@@ -301,6 +311,7 @@ async function runtimeFor(
     });
   }
   let restoredMessages = detail.session.messages ?? [];
+  if (params.backgroundCompletion) restoredMessages = restoredMessages.filter(message => message.id !== params.backgroundCompletion!.id);
   // The current prompt is sent separately below. Exclude its persisted row
   // before attachment hydration so it cannot consume the history byte budget.
   if (currentPrompt !== undefined && params.userMessageId) {
@@ -319,7 +330,7 @@ async function runtimeFor(
   // Older callers without a stable message id retain the previous content match.
   // A Host-started mode turn has no user row at all (its content is a fixed
   // continuation notice), so nothing in the history is its prompt.
-  const hostStartedTurn = modeTurn !== undefined && modeTurn.origin !== "user";
+  const hostStartedTurn = Boolean(params.backgroundCompletion) || (modeTurn !== undefined && modeTurn.origin !== "user");
   if (currentPrompt !== undefined && !params.userMessageId && !hostStartedTurn) {
     const last = history.at(-1);
     if (last?.role === "user" && last.content === currentPrompt) {
@@ -328,6 +339,11 @@ async function runtimeFor(
   }
   const runtime = new DesktopAgentRuntime({
     host: hostProxy,
+    ...(params.pluginModelContextEnabled === true ? {
+      readPluginModelContext: (input, signal) => signal?.aborted
+        ? Promise.resolve(undefined)
+        : hostProxy.call("plugins.modelContext.read", input, 600),
+    } : {}),
     sessionId,
     mode,
     modeDefinition,
@@ -337,8 +353,11 @@ async function runtimeFor(
     commandShell: params.commandShell,
     thinkingLevel,
     infiniteProviderRetry: params.infiniteProviderRetry === true,
+    backgroundJobContinuationEnabled: params.backgroundJobContinuationEnabled === true,
     fastMode: params.fastMode === true,
     jevApiKey: params.jevApiKey,
+    computerUseEnabled: config.computerUseEnabled,
+    codemodeEnabled: config.codemodeEnabled,
     history,
     compaction,
     compactionSettings: params.compactionSettings,
@@ -495,19 +514,12 @@ async function handle(method: string, params: any): Promise<unknown> {
         typeof params.userMessageId === "string" && params.userMessageId
           ? params.userMessageId
           : undefined;
-      // A `permissionMode` override on `agent.prompt` is the per-turn ceiling
-      // from spec §7.3 (R1 leftover). The sidecar accepts it so callers do not
-      // have to guard the field, but tool-approval enforcement still consults
-      // the session's stored mode inside host-core. Once host-core
-      // `session.beginTurn` accepts a per-turn override, this record will drive
-      // the enforcement gate; until then it stays a documented stub.
-      if (typeof params.permissionMode === "string" && params.permissionMode) {
-        // Log-only stub: observable in the sidecar log without affecting
-        // execution. Deliberately omitted from user-visible events.
-        void params.permissionMode;
-      }
+      // The per-turn permission ceiling (spec §7.3) is recorded on the
+      // durable turn by host-core and enforced on every `tools.execute`; the
+      // runtime carries no copy of it.
       const prompt: RuntimePrompt = {
         text: content,
+        ...(params.backgroundCompletion ? { backgroundCompletion: params.backgroundCompletion } : {}),
         mcpServerIds: parseMcpServerIds(params.mcpServerIds),
         mcpToolNames: parseMcpToolNames(params.mcpToolNames),
         attachments,
@@ -538,8 +550,18 @@ async function handle(method: string, params: any): Promise<unknown> {
       }
       const expectedTurnId = String(params.expectedTurnId ?? "");
       if (method === "agent.steeringContext") return runtime.steeringContext(expectedTurnId);
+      const prompt: RuntimePrompt = {
+        text: String(params.content ?? ""),
+        attachments: Array.isArray(params.attachments) ? params.attachments : undefined,
+        mcpServerIds: parseMcpServerIds(params.mcpServerIds),
+        mcpToolNames: parseMcpToolNames(params.mcpToolNames),
+      };
+      if (prompt.attachments?.some(attachment => attachment.lineRange !== undefined)) {
+        runtime.steeringContext(expectedTurnId);
+        return runtime.steer(await runtime.resolveFileLineReferences(prompt), expectedTurnId, params.message);
+      }
       return runtime.steer(
-        { text: String(params.content ?? ""), attachments: params.attachments, mcpServerIds: parseMcpServerIds(params.mcpServerIds), mcpToolNames: parseMcpToolNames(params.mcpToolNames) },
+        prompt,
         expectedTurnId,
         params.message,
       );
